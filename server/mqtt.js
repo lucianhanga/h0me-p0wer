@@ -44,9 +44,8 @@ const FIELDS_0405 = {
   d3: { key: "outputW", factor: 0.1 }, // output_power (TOTAL — the one to use)
   c4: { key: "homeLoadW", factor: 0.1 }, // home_demand ≈ home_load_power
   // Per-string PV (community _A17C1_0405: ca-cd, deciwatts like the other
-  // power fields). scen_info's pv_power block is NOT a live per-string
-  // channel (verified 2026-10-02: values frozen for 20+ min while
-  // photovoltaic_power moved) — MQTT is the only truthful per-string source.
+  // power fields). Fresh values win per channel; a fresh scen_info pv_power
+  // value is the fallback when that MQTT channel is missing or stale.
   ca: { key: "pv1W", factor: 0.1 }, // pv_1_power
   cb: { key: "pv2W", factor: 0.1 }, // pv_2_power
   cc: { key: "pv3W", factor: 0.1 }, // pv_3_power
@@ -115,8 +114,8 @@ export function validMqttPowerTotals(data, pn, pvStringWatts = []) {
   return !(data.pvW === 0 && stringSum > 0);
 }
 
-export function selectPvChannelWatts(mqttWatts, restWatts, mqttFresh) {
-  return (mqttFresh ? mqttWatts : null) ?? restWatts ?? null;
+export function selectPvChannelWatts(mqttWatts, restWatts, mqttFresh, restFresh = true) {
+  return (mqttFresh ? mqttWatts : null) ?? (restFresh ? restWatts : null) ?? null;
 }
 
 // Round like the community client: decimals derived from the factor.
@@ -315,7 +314,7 @@ export class AnkerMqtt {
     this.watchdogTimer = null;
     this.lastDataAt = null; // last telemetry message received
     this.lastPowerDataAt = null; // last complete, plausible aggregate-power bundle
-    this.lastPvStringDataAt = null;
+    this.pvStringDataAt = {};
     this.pvStringWatts = {};
     this.connectedAt = null;
   }
@@ -330,8 +329,9 @@ export class AnkerMqtt {
     return this.isFresh(maxAgeMs) && this.lastPowerDataAt != null && Date.now() - this.lastPowerDataAt < maxAgeMs;
   }
 
-  arePvStringsFresh(maxAgeMs = 120 * 1000) {
-    return this.isFresh(maxAgeMs) && this.lastPvStringDataAt != null && Date.now() - this.lastPvStringDataAt < maxAgeMs;
+  isPvStringFresh(n, maxAgeMs = 120 * 1000) {
+    const ts = this.pvStringDataAt[`pv${n}W`];
+    return this.isFresh(maxAgeMs) && ts != null && Date.now() - ts < maxAgeMs;
   }
 
   // Never rejects: any failure is logged and retried with backoff so MQTT can
@@ -574,14 +574,14 @@ export class AnkerMqtt {
       if (out.pvW != null) data.pvW = out.pvW;
       if (out.temperatureC != null) data.temperatureC = out.temperatureC;
       if (out.homeLoadW != null) data.homeLoadW = out.homeLoadW;
-      // Per-string PV — both maps carry it now (A17C1 ca-cd ×0.1, AE103
-      // c6-c9 raw W); MQTT is the ONLY truthful per-string source
-      // (scen_info's pv_power block is frozen — verified 2026-10-02).
+      // Per-string PV — both maps carry it (A17C1 ca-cd ×0.1, AE103 c6-c9
+      // raw W). Timestamps are per channel so one active sibling cannot keep
+      // another channel's cached value fresh (issue #527 review).
       for (const k of ["pv1W", "pv2W", "pv3W", "pv4W"]) {
         if (out[k] != null) {
           data[k] = out[k];
           this.pvStringWatts[k] = out[k];
-          this.lastPvStringDataAt = out.ts;
+          this.pvStringDataAt[k] = out.ts;
         }
       }
       // AE103 extras (raw pass-through; consumers pick what they know):

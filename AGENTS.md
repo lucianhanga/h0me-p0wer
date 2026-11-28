@@ -233,8 +233,9 @@ production screenshot, check the deployed version:
   SB4 (AE103) control-surface writes unverified (ticket #210). AE103 MQTT
   aggregate PV/charge/output only counts as fresh as a complete, plausible
   bundle; partial messages or zero PV while strings produce fall back to REST.
-  Per-string MQTT freshness is tracked separately, with scen_info values as
-  the fallback (issue #527). Epic #218 leftovers: multi-battery DB persistence
+  Per-channel MQTT freshness is tracked separately, with fresh scen_info
+  values as the fallback; both sources stale means null, not zero (issue #527).
+  Epic #218 leftovers: multi-battery DB persistence
   (battery_snapshots is keyed by bare ts; module_snapshots is per-module-SN).
 
 **Standing facts, still true:**

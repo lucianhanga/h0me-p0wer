@@ -372,9 +372,8 @@ export default function LiveTab() {
                 <FlipTile key={c.n}>
                   <div className="phase-card">
                     <span className="phase-name">{c.name}</span>
-                    {/* watts is null while the unit's MQTT push channel
-                        is stalled — an honest "—", never the frozen
-                        scen_info pv_power number. */}
+                    {/* watts is null only when both this channel's MQTT data
+                        and the scen_info fallback are stale — an honest "—". */}
                     <span className="phase-power">
                       {c.watts != null ? `${c.watts} W` : "—"}
                       {c.watts != null && c.peakW > 0 && (

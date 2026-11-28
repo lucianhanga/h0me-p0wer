@@ -652,8 +652,8 @@ async function computeFlowPayload() {
           // Per-unit PV strings for the Live tab's expanded Solar PV section
           // (2026-09-28, user request): every MPPT channel of every unit,
           // each flagged connected/disconnected (sticky "seen producing"
-          // marker). Fresh MQTT watts win; missing/stale string telemetry
-          // falls back to the current scen_info pv_power block (issue #527).
+          // marker). Fresh MQTT watts win per channel; missing/stale string
+          // telemetry falls back to a fresh scen_info pv_power block (#527).
           pvUnits: livePvUnits(b),
           // Per-unit live values at push cadence (2026-10-02, user request:
           // the simple view's battery stacks must update as fast as the
@@ -2504,6 +2504,7 @@ let lastCloudOkAt = null; // last successful cloud call (for the cloud badge)
 // change (meter fallback is an equally legitimate source, not a broken
 // state, so the rare false-positive here is harmless).
 let lastRestSyncAt = null;
+let lastRestResponseAt = null;
 let lastRestSignature = null; // homeLoadW|gridToHomeW|pvToGridW from the last sync whose values differed from the one before it
 // DOCK ERA (2026-09-27): the site carries multiple solarbanks (SB4 on dock
 // socket A + SB2 Pro on socket B). latestBatteries holds each unit's own
@@ -2579,15 +2580,16 @@ function pvSlotPeakWatts(unitName) {
 // Live per-string watts for /api/flow's pvUnits (2026-10-02, user report:
 // PV total 220 W vs per-string sum 21 W). Fresh MQTT string data (A17C1
 // 0405 ca-cd, AE103 c6-c9) wins. Generic MQTT telemetry does not prove that
-// strings are fresh: when string fields are missing/stale, use scen_info's
-// pv_power value for that channel instead of turning real production into
-// a misleading zero (issue #527).
+// strings are fresh PER CHANNEL: when a channel is missing/stale, use a fresh
+// scen_info pv_power value for that channel instead of turning production
+// into a misleading zero. If both sources are stale, null stays an honest gap.
 function livePvUnits(b) {
+  const restFresh = lastRestResponseAt != null && Date.now() - lastRestResponseAt < 60000;
   return (b.members ?? [])
     .filter((m) => m.pvChannels?.length || pvSlotPeakWatts(m.name))
     .map((m) => {
       const liveM = latestBatteries.get(m.sn);
-      const fresh = batteryMqtts.get(m.sn)?.arePvStringsFresh?.() ?? false;
+      const mqtt = batteryMqtts.get(m.sn);
       const portW = pvSlotPeakWatts(m.name);
       // Curtailment potential (2026-10-13, user request): GHI-based
       // estimate of what the port COULD produce right now — the UI draws
@@ -2595,7 +2597,8 @@ function livePvUnits(b) {
       // higher (i.e. the system is holding the panels back).
       const wPerKwp = pvPotentialWPerKwp();
       let channels = (m.pvChannels ?? []).map((c) => {
-        const w = selectPvChannelWatts(liveM?.[`pv${c.n}W`], c.watts, fresh);
+        const fresh = mqtt?.isPvStringFresh?.(c.n) ?? false;
+        const w = selectPvChannelWatts(liveM?.[`pv${c.n}W`], c.watts, fresh, restFresh);
         const peak = portW?.[c.n - 1] ?? null;
         return {
           ...c,
@@ -3094,6 +3097,7 @@ async function syncBatteryInner() {
   try {
     const info = await anker.getBatteryInfo();
     if (info) {
+      lastRestResponseAt = Date.now();
       // Per-unit state first (dock era: multiple solarbanks per site) —
       // upsertMember preserves each unit's MQTT-only fields across REST.
       for (const m of info.members ?? []) {

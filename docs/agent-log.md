@@ -8145,8 +8145,9 @@ Root causes, all proven against production data:
   while Anker produced. Generic MQTT was fresh but ca-cd were absent; the API
   emitted null and the simple UI displayed null as zero. Raw scen_info at the
   same time carried live pv1/pv2/pv4 values (159/150/147 W). Per-string
-  freshness is now independent too: fresh MQTT channel values win, missing or
-  stale ones fall back to that channel's current scen_info pv_power value.
+  freshness is now independent per channel: fresh MQTT values win, missing or
+  stale ones fall back to that channel's fresh scen_info pv_power value; both
+  sources stale yields null. One active sibling cannot keep another channel fresh.
 - Inline RED→GREEN assertions cover partial totals, producing-strings/zero-PV,
   valid nighttime zeroes, valid positive bundles, per-model freshness, and
   MQTT-missing/stale REST fallback. No historical snapshots or rollups are
