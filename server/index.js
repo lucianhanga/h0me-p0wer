@@ -3105,10 +3105,15 @@ async function syncBatteryInner() {
         // dischargeW) then mixed across sources, producing bogus
         // simultaneous charge+discharge per unit (deriveBatteryFlow on the
         // mix) and mode flips in the aggregate. While a unit's MQTT is
-        // fresh, REST must not overwrite that unit's power/SOC fields.
+        // fresh, REST must not overwrite its SOC. Power totals have their own
+        // freshness: AE103 messages can be partial, or report zero totals while
+        // their PV strings are producing, and must not block REST from repairing
+        // those totals (issue #527).
         const mEff = { ...m };
-        if (batteryMqtts.get(m.sn)?.isFresh?.()) {
-          for (const k of ["soc", "pvW", "chargeW", "outputW", "dischargeW"]) delete mEff[k];
+        const mqtt = batteryMqtts.get(m.sn);
+        if (mqtt?.isFresh?.()) delete mEff.soc;
+        if (mqtt?.isPowerFresh?.()) {
+          for (const k of ["pvW", "chargeW", "outputW", "dischargeW"]) delete mEff[k];
         }
         upsertMember(decoratePvChannels(mEff));
         // Per-module SOC history for units WITHOUT an MQTT map only

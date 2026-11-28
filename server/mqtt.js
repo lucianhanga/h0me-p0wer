@@ -108,6 +108,13 @@ function fields0405For(pn) {
   return FIELDS_0405;
 }
 
+export function validMqttPowerTotals(data, pn, pvStringWatts = []) {
+  if (pn !== "AE103") return true;
+  if (["pvW", "chargeW", "outputW"].some((k) => data[k] == null)) return false;
+  const stringSum = pvStringWatts.reduce((sum, watts) => sum + (watts ?? 0), 0);
+  return !(data.pvW === 0 && stringSum > 0);
+}
+
 // Round like the community client: decimals derived from the factor.
 function applyFactor(raw, factor) {
   if (factor === 1) return raw;
@@ -303,12 +310,19 @@ export class AnkerMqtt {
     this.triggerTimer = null;
     this.watchdogTimer = null;
     this.lastDataAt = null; // last telemetry message received
+    this.lastPowerDataAt = null; // last complete, plausible aggregate-power bundle
+    this.pvStringWatts = {};
     this.connectedAt = null;
   }
 
   // True only when telemetry is actually flowing (not merely connected).
   isFresh(maxAgeMs = 120 * 1000) {
     return this.connected && this.lastDataAt != null && Date.now() - this.lastDataAt < maxAgeMs;
+  }
+
+  isPowerFresh(maxAgeMs = 120 * 1000) {
+    if (this.pn !== "AE103") return this.isFresh(maxAgeMs);
+    return this.isFresh(maxAgeMs) && this.lastPowerDataAt != null && Date.now() - this.lastPowerDataAt < maxAgeMs;
   }
 
   // Never rejects: any failure is logged and retried with backoff so MQTT can
@@ -534,8 +548,9 @@ export class AnkerMqtt {
       const isAE103 = this.pn === "AE103";
       // Only forward keys that actually carry a value (2026-09-29 review):
       // a null/undefined field would overwrite the REST channel's value on
-      // the shared member object — and REST no longer repairs it while this
-      // unit's MQTT is fresh (the cross-source preservation rule).
+      // the shared member object. Aggregate power has a separate freshness
+      // rule below so partial or inconsistent AE103 messages cannot suppress
+      // the REST repair path (issue #527).
       const data = { ts: out.ts };
       const socV = out.soc ?? out.mainSoc ?? null;
       if (socV != null) data.soc = socV;
@@ -554,7 +569,10 @@ export class AnkerMqtt {
       // c6-c9 raw W); MQTT is the ONLY truthful per-string source
       // (scen_info's pv_power block is frozen — verified 2026-10-02).
       for (const k of ["pv1W", "pv2W", "pv3W", "pv4W"]) {
-        if (out[k] != null) data[k] = out[k];
+        if (out[k] != null) {
+          data[k] = out[k];
+          this.pvStringWatts[k] = out[k];
+        }
       }
       // AE103 extras (raw pass-through; consumers pick what they know):
       // gridSignedW = the docked system's grid flow as the unit sees it,
@@ -562,6 +580,11 @@ export class AnkerMqtt {
       if (isAE103) {
         for (const k of ["gridSignedW", "batteryStatus", "heatingPower", "maxLoadW", "batteryPowerSignedW"]) {
           if (out[k] != null) data[k] = out[k];
+        }
+        if (validMqttPowerTotals(data, this.pn, Object.values(this.pvStringWatts))) {
+          this.lastPowerDataAt = data.ts;
+        } else {
+          for (const k of ["pvW", "chargeW", "outputW"]) delete data[k];
         }
       }
       if (!this.loggedFirstData) {
