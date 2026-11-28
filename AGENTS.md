@@ -230,10 +230,12 @@ production screenshot, check the deployed version:
   the standalone simulation harness pattern (fake Date.now + stateful mock
   anker + real PowerPlanController), and live-in-browser checks.
 - **Open items**: docs/phone-*.png screenshots are stale (pre-dock era);
-  SB4 (AE103) control-surface writes unverified (ticket #210; its MQTT map
-  is verified, PV-field factors sanity-checked only at night); epic #218
-  leftovers (multi-battery DB persistence — battery_snapshots is keyed by
-  bare ts; module_snapshots is per-module-SN already).
+  SB4 (AE103) control-surface writes unverified (ticket #210). AE103 MQTT
+  aggregate PV/charge/output only counts as fresh as a complete, plausible
+  bundle; partial messages or zero PV while strings produce fall back to REST.
+  Per-string MQTT freshness is tracked separately, with scen_info values as
+  the fallback (issue #527). Epic #218 leftovers: multi-battery DB persistence
+  (battery_snapshots is keyed by bare ts; module_snapshots is per-module-SN).
 
 **Standing facts, still true:**
 - Meter SN syncs from the live Modbus reading (not hardcoded). Cloud sync

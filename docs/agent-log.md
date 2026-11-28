@@ -8122,3 +8122,32 @@ Root causes, all proven against production data:
 - Browser checks cover two sequential A bars with identical stable fill,
   running-first legend, lane paint order, 9px back bars, 80-character names,
   390 px width, and zero browser exceptions. Vite build and diff check passed.
+
+
+## Solarbank MQTT power and per-string freshness (2026-11-28, issue #527)
+
+- Production v1.5.343 intermittently dropped Solarbank 4 from the simple-view
+  power flow while its per-string values stayed live. A simultaneous sample
+  read 223 W solar in h0me-p0wer vs 951 W from raw Anker scen_info; SB4 REST
+  reported 720 W PV / 430 W output / 290 W charge while the app's merged
+  member held 0/0/0 and the diagram invented 433 W of cell discharge. House
+  total itself was 493 vs 495 W — the source split, not that channel, was bad.
+- Restarting temporarily fixed the values, disproving a static AE103 field-map
+  failure. The real merge flaw was treating ANY fresh 0405 message as proof
+  that every power field was fresh: partial messages or zero totals alongside
+  producing strings blocked the normal REST sync from repairing cached zeros.
+- `AnkerMqtt` now tracks aggregate-power freshness separately. AE103 forwards
+  pvW/chargeW/outputW only as a complete bundle, rejects zero PV while its
+  remembered strings produce, and lets REST own/repair totals until a valid
+  bundle arrives. Valid positive bundles and legitimate all-zero nighttime
+  telemetry keep the fast MQTT path; SOC/status/expansion handling is intact.
+- Related user report in the same session: Solarbank 2 showed 0% per string
+  while Anker produced. Generic MQTT was fresh but ca-cd were absent; the API
+  emitted null and the simple UI displayed null as zero. Raw scen_info at the
+  same time carried live pv1/pv2/pv4 values (159/150/147 W). Per-string
+  freshness is now independent too: fresh MQTT channel values win, missing or
+  stale ones fall back to that channel's current scen_info pv_power value.
+- Inline RED→GREEN assertions cover partial totals, producing-strings/zero-PV,
+  valid nighttime zeroes, valid positive bundles, per-model freshness, and
+  MQTT-missing/stale REST fallback. No historical snapshots or rollups are
+  repaired — the user explicitly scoped this fix to live data going forward.
