@@ -115,6 +115,10 @@ export function validMqttPowerTotals(data, pn, pvStringWatts = []) {
   return !(data.pvW === 0 && stringSum > 0);
 }
 
+export function selectPvChannelWatts(mqttWatts, restWatts, mqttFresh) {
+  return (mqttFresh ? mqttWatts : null) ?? restWatts ?? null;
+}
+
 // Round like the community client: decimals derived from the factor.
 function applyFactor(raw, factor) {
   if (factor === 1) return raw;
@@ -311,6 +315,7 @@ export class AnkerMqtt {
     this.watchdogTimer = null;
     this.lastDataAt = null; // last telemetry message received
     this.lastPowerDataAt = null; // last complete, plausible aggregate-power bundle
+    this.lastPvStringDataAt = null;
     this.pvStringWatts = {};
     this.connectedAt = null;
   }
@@ -323,6 +328,10 @@ export class AnkerMqtt {
   isPowerFresh(maxAgeMs = 120 * 1000) {
     if (this.pn !== "AE103") return this.isFresh(maxAgeMs);
     return this.isFresh(maxAgeMs) && this.lastPowerDataAt != null && Date.now() - this.lastPowerDataAt < maxAgeMs;
+  }
+
+  arePvStringsFresh(maxAgeMs = 120 * 1000) {
+    return this.isFresh(maxAgeMs) && this.lastPvStringDataAt != null && Date.now() - this.lastPvStringDataAt < maxAgeMs;
   }
 
   // Never rejects: any failure is logged and retried with backoff so MQTT can
@@ -572,6 +581,7 @@ export class AnkerMqtt {
         if (out[k] != null) {
           data[k] = out[k];
           this.pvStringWatts[k] = out[k];
+          this.lastPvStringDataAt = out.ts;
         }
       }
       // AE103 extras (raw pass-through; consumers pick what they know):
