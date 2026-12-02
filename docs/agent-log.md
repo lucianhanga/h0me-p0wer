@@ -8152,3 +8152,20 @@ Root causes, all proven against production data:
   valid nighttime zeroes, valid positive bundles, per-model freshness, and
   MQTT-missing/stale REST fallback. No historical snapshots or rollups are
   repaired — the user explicitly scoped this fix to live data going forward.
+
+
+## Production token renewal and current README screenshots (2026-12-02)
+
+- Renewed the expired production API token with `server/generate-token.js` on
+  h-iot-serv, recreated the container without deploying code, and verified a
+  successful authenticated `/api/health`, HTTP 401 without the token, and a
+  healthy Docker health check. The token value stays only in production `.env`
+  and the user's client-configuration instructions.
+- Replaced all six README phone captures from the current production UI through
+  a temporary SSH tunnel and headless Chrome: Welcome, Live, Strategy, Graph,
+  Dashboard, and ROI now use consistent 390×844 images. Existing README paths
+  are unchanged; the stale-screenshot known limitation is removed.
+- Verification: every capture visually inspected with its correct active tab,
+  loaded live data, and no authentication prompt or transient updating label.
+  `git diff --stat` showed only the six intended image replacements before the
+  documentation and routine PR version updates.
