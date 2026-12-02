@@ -8169,3 +8169,15 @@ Root causes, all proven against production data:
   loaded live data, and no authentication prompt or transient updating label.
   `git diff --stat` showed only the six intended image replacements before the
   documentation and routine PR version updates.
+
+
+## README screenshot cache busting (2026-12-02, follow-up to PR #530)
+
+- The merged PNGs were correct on GitHub: the repository blob SHA and the raw
+  download's SHA-256 both matched the local `docs/phone-live.png`. The project
+  page still showed old captures because it reused the same image URLs; raw
+  GitHub responses carry `Cache-Control: max-age=300`, and browser caches can
+  retain the old response beyond the merge.
+- A versioned raw URL returned exactly the new bytes. Added `?v=1.5.346` to all
+  six existing README image references so this update creates a fresh cache key
+  without renaming files or changing the table layout.

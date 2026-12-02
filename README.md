@@ -9,11 +9,11 @@ the battery schedule.
 
 | Welcome (AI briefing) | Live (power flow) | Strategy (battery + power plan) |
 |---|---|---|
-| ![Welcome](docs/phone-welcome.png) | ![Live](docs/phone-live.png) | ![Strategy](docs/phone-battery.png) |
+| ![Welcome](docs/phone-welcome.png?v=1.5.346) | ![Live](docs/phone-live.png?v=1.5.346) | ![Strategy](docs/phone-battery.png?v=1.5.346) |
 
 | Graph (history) | Dashboard (consumption by source) | ROI (payback) |
 |---|---|---|
-| ![Graph](docs/phone-graph.png) | ![Dashboard](docs/phone-dashboard.png) | ![ROI](docs/phone-roi.png) |
+| ![Graph](docs/phone-graph.png?v=1.5.346) | ![Dashboard](docs/phone-dashboard.png?v=1.5.346) | ![ROI](docs/phone-roi.png?v=1.5.346) |
 
 ## The tabs
 
