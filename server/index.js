@@ -6,6 +6,7 @@ import path from "node:path";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import compression from "compression";
 import { WebSocketServer } from "ws";
 import { MeterPoller } from "./modbus.js";
 import { displayDeviceName } from "./device-name.js";
@@ -22,7 +23,7 @@ import { requireAuth, wsTokenValid } from "./auth.js";
 import { trackVisitor, activeVisitors, touchVisitor, visitorInfoFromUpgradeRequest } from "./visitors.js";
 import { pvKwhForDay } from "./welcome-ai.js";
 import { parseWelcomeConfig, geocode, fetchHourlyTemperatures, localDate } from "./welcome-sources.js";
-import { BigConsumerTracker, BigConsumerReporter, bigConsumerPatterns, extractSessions } from "./big-consumers.js";
+import { BigConsumerTracker, BigConsumerReporter, bigConsumerPatterns, extractSessions, prewarmSessions } from "./big-consumers.js";
 import { parseSpan } from "./http-span.js";
 import { respondMembers } from "./member-routes.js";
 import { PowerPlanController } from "./power-plan.js";
@@ -172,6 +173,9 @@ function meterSns() {
 }
 
 const app = express();
+// Gzip/brotli for JSON payloads (charts/consumers are 10-380 KB raw; Cloudflare
+// already compressed at its edge, but LAN-direct had no compression).
+app.use(compression({ threshold: 1024 }));
 app.use(express.json());
 // Token auth (2026-10-05, user request — "its public and everybody can
 // access it"), see auth.js. Scoped to /api only: the static SPA shell
@@ -1419,32 +1423,44 @@ app.get(
 // poll — 7 s baseline, ~2.5 s while a UI is watched); the power curves come
 // from plug_samples because the cloud exposes
 // per-plug DAILY kWh only, no intraday trend.
+// todayKwh integrates today's raw samples per plug (~150 ms of synchronous
+// DB+JS per call on prod), while /api/plugs is polled every 3 s per client.
+// Cache only the kWh map for 2.5 s across all callers; mergedPlugs() live
+// watts below are still computed fresh on every request.
+let todayKwhCache = { at: 0, dayStartMs: 0, data: null };
+
 app.get("/api/plugs", (req, res) => {
   const today = localDate();
-  const since = localDate(new Date(Date.now() - 30 * 86400000));
-  const daily = getPlugDaily(since);
-  const todayKwh = {};
-  for (const r of daily) {
-    if (r.date === today) todayKwh[r.sn] = r.kwh;
-  }
-  // Site-less plugs: no cloud daily kWh — integrate today's local samples.
   const dayStart = new Date();
   dayStart.setHours(0, 0, 0, 0);
-  for (const p of latestAccountPlugs.values()) {
-    todayKwh[p.sn] = plugDayKwhFromSamples(p.sn, dayStart.getTime(), Date.now());
+  const nowMs = Date.now();
+  if (!todayKwhCache.data || todayKwhCache.dayStartMs !== dayStart.getTime() || nowMs - todayKwhCache.at >= 2500) {
+    const since = localDate(new Date(nowMs - 30 * 86400000));
+    const daily = getPlugDaily(since);
+    const nextKwh = {};
+    for (const r of daily) {
+      if (r.date === today) nextKwh[r.sn] = r.kwh;
+    }
+    // Site-less plugs: no cloud daily kWh — integrate today's local samples.
+    for (const p of latestAccountPlugs.values()) {
+      nextKwh[p.sn] = plugDayKwhFromSamples(p.sn, dayStart.getTime(), nowMs);
+    }
+    // Named groups (plug-groups.js): the aggregate's today = Σ members.
+    for (const g of PLUG_GROUPS) {
+      const ms = plugGroupMembers(g.sn);
+      if (!ms.length) continue;
+      nextKwh[g.sn] = Math.round(ms.reduce((a, m) => a + (nextKwh[m.sn] ?? 0), 0) * 100) / 100;
+    }
+    const estimated = estimatedCategories();
+    for (const c of estimated) {
+      nextKwh[c.sn] = Math.round(estimatedKwhForSpan(c, dayStart.getTime(), nowMs) * 100) / 100;
+    }
+    nextKwh[BATT_GRID_SN] = battGridChargeKwh(dayStart.getTime(), nowMs);
+    ensurePlugColors([...estimated.map((c) => c.sn), BATT_GRID_SN]);
+    todayKwhCache = { at: nowMs, dayStartMs: dayStart.getTime(), data: nextKwh };
   }
-  // Named groups (plug-groups.js): the aggregate's today = Σ members.
-  for (const g of PLUG_GROUPS) {
-    const ms = plugGroupMembers(g.sn);
-    if (!ms.length) continue;
-    todayKwh[g.sn] = Math.round(ms.reduce((a, m) => a + (todayKwh[m.sn] ?? 0), 0) * 100) / 100;
-  }
+  const todayKwh = todayKwhCache.data;
   const estimated = estimatedCategories();
-  for (const c of estimated) {
-    todayKwh[c.sn] = Math.round(estimatedKwhForSpan(c, dayStart.getTime(), Date.now()) * 100) / 100;
-  }
-  todayKwh[BATT_GRID_SN] = battGridChargeKwh(dayStart.getTime(), Date.now());
-  ensurePlugColors([...estimated.map((c) => c.sn), BATT_GRID_SN]);
   const colorIdx = getPlugColorIdx();
   res.json({
     ok: true,
@@ -3607,6 +3623,9 @@ app.get("/api/big-consumers/sessions", (req, res) => {
 });
 
 startBackupScheduler(); // Azure GFS backup, daily 03:17 when AZURE_BACKUP_URL is set
+// Precompute per-pattern session trackers shortly after boot (yields between
+// patterns) so the first /api/big-consumers/sessions poll is already cheap.
+setTimeout(() => prewarmSessions().catch((e) => console.warn(`[sessions] prewarm failed: ${e.message}`)), 5000).unref();
 // PV curtailment potential (GHI-based ghost bars on the PV tiles) — hourly
 // weather data, refreshed on a relaxed cadence; first call right away.
 refreshPvPotential();

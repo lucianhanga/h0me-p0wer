@@ -116,107 +116,129 @@ async function recentHistory(timeseriesUrl) {
 }
 
 export function registerWatchRoute(app, deps) {
+  // The four blocks below read independent sources — fetch them concurrently
+  // (sequential awaits summed four DB/loopback latencies into every watch
+  // poll, 2026-12-31 ~0.85 s) and cache briefly for overlapping polls.
+  let cache = { at: 0, out: null };
+
   app.get("/api/watch/status", async (req, res) => {
-    const out = {};
-    try {
-      const flow = await deps.getFlowPayload();
-      const battery = flow?.battery;
-      // Signed grid (positive = importing, negative = exporting) — same
-      // convention /api/flow's diagram uses, reconstructed from the
-      // already-split import/export the payload returns (do not flip it).
-      const gridW =
-        flow?.grid?.import != null || flow?.grid?.export != null
-          ? (flow.grid.import ?? 0) - (flow.grid.export ?? 0)
-          : null;
-      // Net battery power (positive = charging) — charge minus the actual
-      // cells discharge (NOT outputW, which also carries PV pass-through;
-      // same `cells` field the Live tab's charge/discharge tile uses).
-      const batteryPowerW =
-        battery?.charge != null || battery?.cells != null
-          ? (battery?.charge ?? 0) - (battery?.cells ?? 0)
-          : null;
-      Object.assign(out, {
-        solar: w2kw(flow?.pv?.production),
-        home: w2kw(flow?.home?.consumption),
-        grid: w2kw(gridW),
-        // Already the SYSTEM-wide aggregate, not one unit's reading —
-        // battery.soc comes from Anker's site-level total_battery_power
-        // (see recomputeAggregate()'s comment in index.js), and
-        // capacityKwh is systemCapacityKwh()'s sum over every unit/pack.
-        battery: battery?.soc ?? null,
-        batteryPower: w2kw(batteryPowerW),
-        batteryCapacity: battery?.capacityKwh ?? null,
-        batteryMinutesToFull: minutesToFull(battery),
-        batteryMinutesToEmpty: minutesToEmpty(battery),
-        // Low/high SOC thresholds for the watch's fill-bar markers (the
-        // SAME effective floor/ceiling the account and the power-plan
-        // controller use elsewhere in this backend — see the comment on
-        // `floorPct` in index.js).
-        batteryFloorPct: battery?.floorPct ?? null,
-        batteryMaxPct: battery?.maxPct ?? null,
-      });
-    } catch (err) {
-      console.warn(`[watch] live flow failed (${err.message})`);
-    }
+    if (cache.out && Date.now() - cache.at < 4000) return res.json(cache.out);
 
-    try {
-      // Internal loopback call, same process (see welcome.js/daybrief.js
-      // for the same pattern) — reuses /api/stats/overview's existing,
-      // gap-handling-heavy today computation rather than re-deriving it.
-      const overview = await fetchJson(deps.statsOverviewUrl, { headers: internalAuthHeaders() }).catch(() => null);
-      const flows = overview?.data?.flows;
-      const today = overview?.data?.byPeriod?.today;
-      const costs = overview?.data?.costs;
-      // homeToday/exportedToday/importedToday read from `flows` — verified
-      // against `today` (gridKwh/exportKwh/homeKwh) to be the exact same
-      // values, just differently named, so either source works for those.
-      //
-      // solarDirectToday/batteryDischargedToday/batteryChargedToday MUST
-      // come from `today`, not `flows` — they are NOT interchangeable
-      // there, despite the similar names (a bug previously, fixed here to
-      // match the web app's own Dashboard.jsx, which reads this same
-      // `byPeriod.today` object):
-      //   - flows.pvKwh is TOTAL production (identical to
-      //     today.pvProducedKwh) — NOT PV-direct-to-home. today.pvKwh is
-      //     the real direct-to-home figure, derived from pvToHomeKwh.
-      //   - flows.battDischargedKwh is the inverter's RAW discharge,
-      //     which still includes PV pass-through — double-counting that
-      //     pass-through against the separate PV figure above.
-      //     today.battKwh is cells-only (dischargedKwh − pvToHomeKwh),
-      //     the figure that actually sums with grid/PV to ~homeKwh.
-      //   - flows.battChargedKwh vs today.battInKwh differ by small gap-
-      //     backfill rounding; today.battInKwh is what Dashboard.jsx
-      //     actually reads for "to battery," so use that for parity.
-      Object.assign(out, {
-        solarToday: today?.pvProducedKwh ?? null,
-        solarDirectToday: today?.pvKwh ?? null,
-        homeToday: flows?.homeKwh ?? null,
-        exportedToday: flows?.gridExportKwh ?? null,
-        importedToday: flows?.gridImportKwh ?? null,
-        batteryDischargedToday: today?.battKwh ?? null,
-        batteryChargedToday: today?.battInKwh ?? null,
-        spentToday: costs?.today ?? null,
-        savedToday: costs?.batterySavingsToday ?? null,
-      });
-    } catch (err) {
-      console.warn(`[watch] stats-overview fetch failed (${err.message})`);
-    }
+    const liveTask = (async () => {
+      try {
+        const flow = await deps.getFlowPayload();
+        const battery = flow?.battery;
+        // Signed grid (positive = importing, negative = exporting) — same
+        // convention /api/flow's diagram uses, reconstructed from the
+        // already-split import/export the payload returns (do not flip it).
+        const gridW =
+          flow?.grid?.import != null || flow?.grid?.export != null
+            ? (flow.grid.import ?? 0) - (flow.grid.export ?? 0)
+            : null;
+        // Net battery power (positive = charging) — charge minus the actual
+        // cells discharge (NOT outputW, which also carries PV pass-through;
+        // same `cells` field the Live tab's charge/discharge tile uses).
+        const batteryPowerW =
+          battery?.charge != null || battery?.cells != null
+            ? (battery?.charge ?? 0) - (battery?.cells ?? 0)
+            : null;
+        return {
+          solar: w2kw(flow?.pv?.production),
+          home: w2kw(flow?.home?.consumption),
+          grid: w2kw(gridW),
+          // Already the SYSTEM-wide aggregate, not one unit's reading —
+          // battery.soc comes from Anker's site-level total_battery_power
+          // (see recomputeAggregate()'s comment in index.js), and
+          // capacityKwh is systemCapacityKwh()'s sum over every unit/pack.
+          battery: battery?.soc ?? null,
+          batteryPower: w2kw(batteryPowerW),
+          batteryCapacity: battery?.capacityKwh ?? null,
+          batteryMinutesToFull: minutesToFull(battery),
+          batteryMinutesToEmpty: minutesToEmpty(battery),
+          // Low/high SOC thresholds for the watch's fill-bar markers (the
+          // SAME effective floor/ceiling the account and the power-plan
+          // controller use everywhere in this backend — see the comment on
+          // `floorPct` in index.js).
+          batteryFloorPct: battery?.floorPct ?? null,
+          batteryMaxPct: battery?.maxPct ?? null,
+        };
+      } catch (err) {
+        console.warn(`[watch] live flow failed (${err.message})`);
+        return {};
+      }
+    })();
 
-    try {
-      const url = deps.statsOverviewUrl.replace("/api/stats/overview", "/api/stats/consumers?type=day&offset=0");
-      const consumers = await fetchJson(url, { headers: internalAuthHeaders() }).catch(() => null);
-      out.consumersToday = (consumers?.data?.plugs ?? []).map((p) => ({ name: p.name, kwh: p.kwh }));
-      out.consumersRestToday = consumers?.data?.restKwh ?? null;
-    } catch (err) {
-      console.warn(`[watch] consumers fetch failed (${err.message})`);
-    }
+    const overviewTask = (async () => {
+      try {
+        // Internal loopback call, same process (see welcome.js/daybrief.js
+        // for the same pattern) — reuses /api/stats/overview's existing,
+        // gap-handling-heavy today computation rather than re-deriving it.
+        const overview = await fetchJson(deps.statsOverviewUrl, { headers: internalAuthHeaders() }).catch(() => null);
+        const flows = overview?.data?.flows;
+        const today = overview?.data?.byPeriod?.today;
+        const costs = overview?.data?.costs;
+        // homeToday/exportedToday/importedToday read from `flows` — verified
+        // against `today` (gridKwh/exportKwh/homeKwh) to be the exact same
+        // values, just differently named, so either source works for those.
+        //
+        // solarDirectToday/batteryDischargedToday/batteryChargedToday MUST
+        // come from `today`, not `flows` — they are NOT interchangeable
+        // there, despite the similar names (a bug previously, fixed here to
+        // match the web app's own Dashboard.jsx, which reads this same
+        // `byPeriod.today` object):
+        //   - flows.pvKwh is TOTAL production (identical to
+        //     today.pvProducedKwh) — NOT PV-direct-to-home. today.pvKwh is
+        //     the real direct-to-home figure, derived from pvToHomeKwh.
+        //   - flows.battDischargedKwh is the inverter's RAW discharge,
+        //     which still includes PV pass-through — double-counting that
+        //     pass-through against the separate PV figure above.
+        //     today.battKwh is cells-only (dischargedKwh − pvToHomeKwh),
+        //     the figure that actually sums with grid/PV to ~homeKwh.
+        //   - flows.battChargedKwh vs today.battInKwh differ by small gap-
+        //     backfill rounding; today.battInKwh is what Dashboard.jsx
+        //     actually reads for "to battery," so use that for parity.
+        return {
+          solarToday: today?.pvProducedKwh ?? null,
+          solarDirectToday: today?.pvKwh ?? null,
+          homeToday: flows?.homeKwh ?? null,
+          exportedToday: flows?.gridExportKwh ?? null,
+          importedToday: flows?.gridImportKwh ?? null,
+          batteryDischargedToday: today?.battKwh ?? null,
+          batteryChargedToday: today?.battInKwh ?? null,
+          spentToday: costs?.today ?? null,
+          savedToday: costs?.batterySavingsToday ?? null,
+        };
+      } catch (err) {
+        console.warn(`[watch] stats-overview fetch failed (${err.message})`);
+        return {};
+      }
+    })();
 
-    try {
-      Object.assign(out, await recentHistory(deps.timeseriesUrl));
-    } catch (err) {
-      console.warn(`[watch] timeseries fetch failed (${err.message})`);
-    }
+    const consumersTask = (async () => {
+      try {
+        const url = deps.statsOverviewUrl.replace("/api/stats/overview", "/api/stats/consumers?type=day&offset=0");
+        const consumers = await fetchJson(url, { headers: internalAuthHeaders() }).catch(() => null);
+        return {
+          consumersToday: (consumers?.data?.plugs ?? []).map((p) => ({ name: p.name, kwh: p.kwh })),
+          consumersRestToday: consumers?.data?.restKwh ?? null,
+        };
+      } catch (err) {
+        console.warn(`[watch] consumers fetch failed (${err.message})`);
+        return {};
+      }
+    })();
 
+    const historyTask = (async () => {
+      try {
+        return await recentHistory(deps.timeseriesUrl);
+      } catch (err) {
+        console.warn(`[watch] timeseries fetch failed (${err.message})`);
+        return {};
+      }
+    })();
+
+    const out = Object.assign({}, ...(await Promise.all([liveTask, overviewTask, consumersTask, historyTask])));
+    cache = { at: Date.now(), out };
     res.json(out);
   });
 }

@@ -673,51 +673,53 @@ export function getSnapshotBuckets(fromMs, toMs, bucketMs) {
   // isolated 1 s extremes are dropped), and the envelope uses the
   // SECOND-most-extreme sample (a spike must persist ≥ 2 samples to shape
   // the visible band). Energy math elsewhere uses raw rows, untouched.
-  const buckets = new Map(); // bt -> {grid:{vals:[]}, ...}
-  for (const r of selectSnapshotRows.all(fromMs, toMs)) {
+  const buckets = new Map(); // bt -> { grid?: number[], l1?: number[], ... }
+  for (const r of selectSnapshotRows.iterate(fromMs, toMs)) {
     const bt = Math.floor(r.ts / bucketMs) * bucketMs;
     let b = buckets.get(bt);
     if (!b) {
       b = {};
       buckets.set(bt, b);
     }
-    for (const [key, value] of [
-      ["grid", r.grid_total],
-      ["l1", r.grid_l1],
-      ["l2", r.grid_l2],
-      ["l3", r.grid_l3],
-      ["solar", r.solar_total],
-    ]) {
-      if (value == null) continue;
-      const cell = (b[key] ??= { vals: [] });
-      cell.vals.push(value);
-    }
+    if (r.grid_total != null) (b.grid ??= []).push(r.grid_total);
+    if (r.grid_l1 != null) (b.l1 ??= []).push(r.grid_l1);
+    if (r.grid_l2 != null) (b.l2 ??= []).push(r.grid_l2);
+    if (r.grid_l3 != null) (b.l3 ??= []).push(r.grid_l3);
+    if (r.solar_total != null) (b.solar ??= []).push(r.solar_total);
   }
   const trimmed = (vals) => {
-    if (!vals.length) return { mean: null, min: null, max: null };
-    if (vals.length < 5) {
-      const s = vals.reduce((a, v) => a + v, 0);
-      return { mean: s / vals.length, min: Math.min(...vals), max: Math.max(...vals) };
+    const n = vals.length;
+    if (!n) return { mean: null, min: null, max: null };
+    if (n < 5) {
+      let s = 0;
+      for (let i = 0; i < n; i++) s += vals[i];
+      let lo = vals[0], hi = vals[0];
+      for (let i = 1; i < n; i++) {
+        if (vals[i] < lo) lo = vals[i];
+        if (vals[i] > hi) hi = vals[i];
+      }
+      return { mean: s / n, min: lo, max: hi };
     }
-    const sorted = [...vals].sort((a, b) => a - b);
-    const inner = sorted.slice(1, -1);
+    vals.sort((a, b) => a - b);
+    let s = 0;
+    for (let i = 1; i < n - 1; i++) s += vals[i];
     return {
-      mean: inner.reduce((a, v) => a + v, 0) / inner.length,
-      min: sorted[1], // second-lowest
-      max: sorted[sorted.length - 2], // second-highest
+      mean: s / (n - 2),
+      min: vals[1], // second-lowest
+      max: vals[n - 2], // second-highest
     };
   };
   return [...buckets.entries()].map(([bt, b]) => {
-    const g = b.grid ? trimmed(b.grid.vals) : {};
+    const g = b.grid ? trimmed(b.grid) : {};
     return {
       bt,
       grid: g.mean ?? null,
       gridMin: g.min ?? null,
       gridMax: g.max ?? null,
-      l1: b.l1 ? trimmed(b.l1.vals).mean : null,
-      l2: b.l2 ? trimmed(b.l2.vals).mean : null,
-      l3: b.l3 ? trimmed(b.l3.vals).mean : null,
-      solar: b.solar ? trimmed(b.solar.vals).mean : null,
+      l1: b.l1 ? trimmed(b.l1).mean : null,
+      l2: b.l2 ? trimmed(b.l2).mean : null,
+      l3: b.l3 ? trimmed(b.l3).mean : null,
+      solar: b.solar ? trimmed(b.solar).mean : null,
     };
   });
 }
@@ -1236,6 +1238,14 @@ const selectPlugSamplesForSn = db.prepare(
 // sn-filtered sample rows for the timeseries endpoint's per-card queries.
 export function getPlugSamplesForSn(sn, fromMs, toMs) {
   return selectPlugSamplesForSn.all(sn, fromMs, toMs);
+}
+
+const selectLastPlugSampleAtOrBefore = db.prepare(
+  `SELECT ts, watts FROM plug_samples WHERE sn = ? AND ts <= ? AND watts IS NOT NULL ORDER BY ts DESC LIMIT 1`,
+);
+
+export function getLastPlugSampleAtOrBefore(sn, tsMs) {
+  return selectLastPlugSampleAtOrBefore.get(sn, tsMs) ?? null;
 }
 
 // Bucketed averages, aggregated IN SQLITE (2026-10-14, production slowness:

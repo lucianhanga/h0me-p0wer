@@ -3,6 +3,7 @@ import echarts from "../echarts.js";
 import QuadFlipTile from "./QuadFlipTile.jsx";
 import { useT } from "../i18n/LanguageProvider.jsx";
 import { readCached, writeCached, periodImmutable } from "../historyCache.js";
+import { fetchJsonShared } from "../sharedFetch.js";
 import { plugColor, REST_COLOR } from "../plugs/PlugsTab.jsx";
 import { consumerListRows } from "./consumerRows.js";
 import { CHART_COLORS } from "./chartTheme.js";
@@ -207,7 +208,7 @@ export default function ConsumersPeriodCard({ type, title }) {
         const hit = readCached(url, 2 * 60 * 1000);
         if (hit?.ok) return hit.data;
       }
-      const j = await fetch(url).then((r) => r.json());
+      const j = await fetchJsonShared(url);
       if (!j.ok) return null;
       writeCached(url, j);
       return j.data;

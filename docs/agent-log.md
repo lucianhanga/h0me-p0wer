@@ -8181,3 +8181,73 @@ Root causes, all proven against production data:
 - A versioned raw URL returned exactly the new bytes. Added `?v=1.5.346` to all
   six existing README image references so this update creates a fresh cache key
   without renaming files or changing the table layout.
+
+
+## API latency overhaul (2026-12-31, perf/api-latency)
+
+User report: API calls felt slow ("is it Cloudflare or the code?"). Measured on
+production (then at `192.168.1.81`, tunnel `https://h0me-p0wer.lucianhanga.stream`
+→ cloudflared `localhost:3001`):
+
+- Cloudflare added only ~30–50 ms per request and compressed JSON at its edge
+  (Brotli: 382 KB chart JSON → 29 KB on wire). Direct container calls were
+  ~1.3 ms for `/api/health` and `/api/flow` WHEN IDLE.
+- Real cause: synchronous `node:sqlite` + JS loops on the single Node thread.
+  Proven: `/api/flow` went from 1.3 ms baseline to **2.22 s** while one
+  `/api/big-consumers/sessions` + two `/api/stats/consumers` ran concurrently.
+- Hot spots found by profiling on prod's real DB (`plug_samples` 4.13M rows /
+  ~600k/day over 7d retention, `snapshots` ~130k rows, 490 MB DB):
+  1. `extractSessions` read `[from - 7d, to]` raw rows for each pattern SN into
+     `{ts,watts,sn}` objects + JS `sort` — ~1M rows (~1.7–2.3 s per call). The
+     default simple view's `SimpleDevicesToday` polls a 7d window every 60 s.
+  2. `/api/plugs` (polled every 3 s) recomputed today's trapezoid kWh from all
+     raw rows per site-less plug + all of today's `battery_snapshots`
+     (`battGridChargeKwh`) on every call (~150–180 ms).
+  3. `/api/stats/consumers?type=day` pulled all ~600k raw `plug_samples` + ~80k
+     battery rows for the day into JS to build 24 hourly means (~450 ms).
+  4. `/api/timeseries` called `getSnapshotBuckets`, which materialized all raw
+     `snapshots` rows and allocated 5 arrays/row for trimmed means/envelopes
+     (~214–380 ms).
+  5. `/api/watch/status` awaited 4 loopback fetches (`overview`, `consumers`,
+     `timeseries`) sequentially (~850 ms), each themselves slow endpoints.
+  6. `usePolledResource` had no in-flight sharing: `ConsumersSection`'s probe
+     plus its 4 `ConsumersPeriodCard`s fired duplicate cold-load requests.
+
+Fixes shipped:
+- `big-consumers.js`: per-pattern incremental session trackers (anchored 6 h
+  before first window, fed only new rows after that; 6 h warm-up verified exact
+  on prod sessions). Closed interior sessions emit precomputed unclipped totals
+  directly; the at-most-one session per pattern straddling `from` integrates
+  only `[from, end]` rows seeded from `getLastPlugSampleAtOrBefore`. Explicit
+  historical windows reaching behind tracker horizon run a 6 h-warm-up bounded
+  replay without mutating tracker state. `prewarmSessions()` runs 5 s after
+  boot yielding between patterns (~0.55 s one-time total on prod snapshot).
+  Cross-SN merge uses 15-min paged `.all()` slices — `node:sqlite` iterators
+  throw `ERR_INVALID_STATE` when interleaved with other queries on the same
+  connection (caught by local verification before merge).
+- `/api/plugs`: `todayKwh` map cached 2.5 s across callers; `mergedPlugs()` live
+  watts still computed fresh on every call.
+- `stats.js` `/api/stats/consumers`: day hourly means via SQL
+  `getPlugSamplesBucketed` / `getBattGridChargeBucketed` (0/480 value mismatches
+  vs old JS loop); payload cached 15 s for `offset=0`, 60 s for past offsets.
+- `getSnapshotBuckets` streams via `.iterate()` (single open iterator, no other
+  queries inside loop) with direct pushes and in-place sort — output verified
+  deep-equal to old implementation across 1h/6h/24h/48h.
+- `watch.js`: four tasks run via `Promise.all` keeping per-task `.catch` field
+  fallback; result cached 4 s.
+- `compression` (`threshold: 1024`) added to `server/` and mounted before
+  `express.json()` / `/api` auth (LAN-direct now gets gzip/br too).
+- Frontend: `web/src/sharedFetch.js` `fetchJsonShared(url)` shares in-flight
+  JSON GET promises; used by `usePolledResource` and `ConsumersPeriodCard`.
+
+Verification on a VACUUM-INTO snapshot of prod's DB pulled to this Mac (and a
+throwaway isolated server on :3199 with `CLOUD_ENABLED=false`,
+`POWER_PLAN_DISABLE=true`): 100% deep equality on sessions across historical,
+live advancing, and boundary-straddling windows (12/12 straddlers exact).
+Live HTTP after boot prewarm: `/api/big-consumers/sessions` (7d) **1.6–2.8 ms**
+(was 1,700–2,300 ms), `/api/plugs` ~1–20 ms (was 150–850 ms),
+`/api/stats/consumers` ~1 ms cached / 5–117 ms cold (was 450 ms), `/api/timeseries`
+~102 ms with gzip header present (was 230–380 ms), `/api/watch/status` 159 ms
+cold / 1 ms cached (was 850 ms). `/api/flow` stayed **2.4–2.8 ms** under a
+concurrent burst of sessions + consumers requests (was 2,217 ms). Production
+deploy left to the user (`git pull --ff-only && docker compose up -d --build`).

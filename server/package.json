@@ -1,7 +1,7 @@
 {
   "name": "h0me-p0wer-server",
   "private": true,
-  "version": "1.5.346",
+  "version": "1.5.347",
   "type": "module",
   "main": "index.js",
   "engines": {
@@ -12,6 +12,7 @@
     "dev": "node --watch index.js"
   },
   "dependencies": {
+    "compression": "^1.8.2",
     "dotenv": "^18.0.8",
     "express": "^5.2.1",
     "modbus-serial": "^8.0.17",
