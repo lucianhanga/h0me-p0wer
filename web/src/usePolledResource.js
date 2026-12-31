@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { readCached, writeCached } from "./historyCache.js";
+import { fetchJsonShared } from "./sharedFetch.js";
 
 // Poll a JSON endpoint on an interval, exposing {data, error, loading,
 // refresh, setData} — retires the fetch+useEffect+setInterval+error-state
@@ -50,8 +51,7 @@ export function usePolledResource(
         if (fresh) return Promise.resolve();
       }
     }
-    return fetch(url)
-      .then((r) => r.json())
+    return fetchJsonShared(url)
       .then((res) => {
         if (!mounted.current) return;
         if (!res.ok) throw new Error(res.error ?? "request failed");

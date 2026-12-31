@@ -184,7 +184,14 @@ EPIPE noise on every client disconnect).
   live names in battery-params.js, plug_daily names on write AND read
   (pre-convention rows stay prefixed in the DB).
 - `node:sqlite` binds JS numbers as REAL → SQL `(ts/b)*b` is float division;
-  **bucket in JS, not SQL**.
+  **bucket in JS, not SQL** (or SQL `ts % CAST(? AS INTEGER)` as in
+  `selectPlugSamplesBucketed`).
+- `node:sqlite` `stmt.iterate()` iterators invalidate (`ERR_INVALID_STATE`)
+  when another query runs on the same connection while open — don't interleave
+  multiple iterators; merge paged `.all()` slices instead (`mergeSnRows` in
+  `big-consumers.js`). Also avoid `.all()` on multi-hundred-thousand-row ranges:
+  row-object materialization alone blocks the event loop (~300 ms per 200k rows).
+- Express uses `compression` (`threshold: 1024`) mounted before `/api` auth.
 - `.env` lives at the repo ROOT; `index.js` resolves it relative to the module
   (works from any cwd). Don't "fix" it back to bare `dotenv/config`.
 - SIGINT shutdown must terminate WS clients or `server.close()` hangs forever.

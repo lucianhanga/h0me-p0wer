@@ -11,7 +11,12 @@
 // END_W for endGraceMs(pattern) — 20 minutes normally, 45 for dishwashers.
 
 import { fetchJson } from "./welcome-sources.js";
-import { getAllPlugNames, getPlugSamplesForSn, getPlugColorIdx } from "./db.js";
+import {
+  getAllPlugNames,
+  getPlugSamplesForSn,
+  getPlugColorIdx,
+  getLastPlugSampleAtOrBefore,
+} from "./db.js";
 import { plugGroupForName } from "./plug-groups.js";
 
 const START_W = 100; // draw that means "this appliance is working"
@@ -195,79 +200,273 @@ export class BigConsumerReporter {
 // power, peak power and consumed energy (trapezoid over the raw samples,
 // 15-min gap clamp like plugDayKwhFromSamples). Patterns group member
 // plugs exactly like the live tracker ("cooking" = cooking + cooking2).
-export function extractSessions(fromMs, toMs, patterns = bigConsumerPatterns()) {
-  const names = getAllPlugNames(); // Map sn -> display name
-  const byPattern = new Map(); // pattern -> Set(sn)
+// Replaying [from - 7d, to] raw rows on EVERY request materialized ~1M row
+// objects per call and blocked the Node event
+// loop for ~1.8 s on production (2026-12-31, measured: /api/flow jumped from
+// 1.3 ms to 2.2 s during one call). Instead each pattern keeps an incremental
+// replay tracker fed only new samples since the previous call; closed
+// sessions keep their unclipped totals (identical to window-clipped totals for
+// any session starting >= from and ending <= to), and the at-most-one session
+// per pattern that straddles `from` has its in-window Wh/peak integrated on
+// demand from only that session's rows.
+
+const INITIAL_WARMUP_MS = 6 * 3600 * 1000;
+const sessionTrackers = new Map(); // key -> tracker
+
+// Fetches half-open 15-min slices with .all() rather than interleaved
+// iterators — node:sqlite invalidates open iterators when other queries run
+// on the same connection. Slices keep per-chunk arrays small (~300 rows/SN).
+function mergeSnRows(snArr, fromMs, toMs, onRow) {
+  const SLICE_MS = 15 * 60 * 1000;
+  if (fromMs > toMs) return;
+  for (let sFrom = fromMs; sFrom <= toMs; sFrom += SLICE_MS) {
+    const sTo = Math.min(toMs, sFrom + SLICE_MS - 1);
+    const lists = snArr.map((sn) => getPlugSamplesForSn(sn, sFrom, sTo));
+    if (lists.length === 1) {
+      const sn = snArr[0];
+      for (const r of lists[0]) onRow(r.ts, r.watts, sn);
+    } else {
+      const idx = lists.map(() => 0);
+      for (;;) {
+        let best = -1;
+        for (let i = 0; i < lists.length; i++) {
+          if (idx[i] >= lists[i].length) continue;
+          if (best < 0 || lists[i][idx[i]].ts < lists[best][idx[best]].ts) best = i;
+        }
+        if (best < 0) break;
+        const r = lists[best][idx[best]++];
+        onRow(r.ts, r.watts, snArr[best]);
+      }
+    }
+  }
+}
+
+function groupMeta(names) {
+  const displayName = (sn) => {
+    const n = names.get(sn) ?? sn;
+    return plugGroupForName(n)?.name ?? n;
+  };
+  const repSn = (sn) => plugGroupForName(names.get(sn) ?? "")?.sn ?? sn;
+  return { displayName, repSn };
+}
+
+function createSm() {
+  return { lastW: new Map(), cur: null, closed: [] };
+}
+
+function pushSample(sm, pattern, ts, sn, watts, clipFrom, toMs, meta) {
+  if (watts == null) return;
+  sm.lastW.set(sn, watts);
+  let sumW = 0;
+  for (const v of sm.lastW.values()) sumW += v;
+  if (!sm.cur) {
+    if (sumW >= START_W) {
+      sm.cur = {
+        device: meta.displayName(sn),
+        repSn: meta.repSn(sn),
+        startTs: ts,
+        belowSince: null,
+        peakW: 0,
+        wh: 0,
+        prevTs: ts,
+        prevW: sumW,
+      };
+    }
+    return;
+  }
+  const integrationFrom = Math.max(sm.cur.prevTs, clipFrom);
+  const integrationTo = Math.min(ts, toMs);
+  const dtH = integrationFrom < integrationTo ? Math.min(integrationTo - integrationFrom, 15 * 60 * 1000) / 3600000 : 0;
+  sm.cur.wh += ((sm.cur.prevW + sumW) / 2) * dtH;
+  sm.cur.prevTs = ts;
+  sm.cur.prevW = sumW;
+  if (ts >= clipFrom) sm.cur.peakW = Math.max(sm.cur.peakW, sumW);
+  if (sumW >= START_W) {
+    sm.cur.belowSince = null;
+  } else if (sumW < END_W) {
+    sm.cur.belowSince ??= ts;
+    if (ts - sm.cur.belowSince >= endGraceMs(pattern)) {
+      sm.closed.push({
+        device: sm.cur.device,
+        repSn: sm.cur.repSn,
+        startTs: sm.cur.startTs,
+        endTs: ts,
+        wh: sm.cur.wh,
+        peakW: sm.cur.peakW,
+      });
+      sm.cur = null;
+    }
+  }
+}
+
+function makeTracker(pattern, snArr, names, anchorMs, toMs) {
+  const meta = groupMeta(names);
+  const sm = createSm();
+  const state = { pattern, snArr, sm, meta, lastEventTs: anchorMs - 1, anchorMs, fedToMs: toMs };
+  mergeSnRows(state.snArr, anchorMs, toMs, (ts, watts, sn) => {
+    if (ts > state.lastEventTs) state.lastEventTs = ts;
+    pushSample(sm, pattern, ts, sn, watts, -Infinity, toMs, meta);
+  });
+  return state;
+}
+
+function advanceTracker(state, toMs) {
+  if (toMs <= state.fedToMs) return;
+  const { pattern, snArr, sm, meta } = state;
+  mergeSnRows(state.snArr, state.lastEventTs + 1, toMs, (ts, watts, sn) => {
+    if (ts > state.lastEventTs) state.lastEventTs = ts;
+    pushSample(sm, pattern, ts, sn, watts, -Infinity, toMs, meta);
+  });
+  state.fedToMs = toMs;
+  if (sm.closed.length > 300) {
+    const cutoff = toMs - 10 * 86400000;
+    sm.closed = sm.closed.filter((c) => c.endTs >= cutoff);
+  }
+}
+
+// Window-clipped Wh and peakW for the (at most one) session per pattern that
+// started before fromMs: seeds carry-forward watts from each SN's last sample
+// <= fromMs, then integrates only samples in (fromMs, endMs]. Close times are
+// already known from the tracker, so no session state transitions run here.
+function integrateWindowWhPeak(snArr, fromMs, endMs) {
+  const lastW = new Map();
+  for (const sn of snArr) {
+    const r = getLastPlugSampleAtOrBefore(sn, fromMs);
+    if (r) lastW.set(sn, r.watts);
+  }
+  let prevTs = fromMs;
+  let prevW = 0;
+  for (const v of lastW.values()) prevW += v;
+  let wh = 0;
+  let peakW = 0;
+  mergeSnRows(snArr, fromMs, endMs, (ts, watts, sn) => {
+    if (watts == null) return;
+    lastW.set(sn, watts);
+    let sumW = 0;
+    for (const v of lastW.values()) sumW += v;
+    const integrationFrom = Math.max(prevTs, fromMs);
+    const integrationTo = Math.min(ts, endMs);
+    const dtH = integrationFrom < integrationTo ? Math.min(integrationTo - integrationFrom, 15 * 60 * 1000) / 3600000 : 0;
+    wh += ((prevW + sumW) / 2) * dtH;
+    prevTs = ts;
+    prevW = sumW;
+    if (ts >= fromMs) peakW = Math.max(peakW, sumW);
+  });
+  return { wh, peakW };
+}
+
+function patternMap(names, patterns) {
+  const byPattern = new Map();
   for (const [sn, name] of names) {
     const pattern = patterns.find((pt) => (name ?? "").toLowerCase().includes(pt));
     if (!pattern) continue;
     if (!byPattern.has(pattern)) byPattern.set(pattern, new Set());
     byPattern.get(pattern).add(sn);
   }
-  const sampleFromMs = Math.max(0, fromMs - 7 * 86400000);
+  return byPattern;
+}
+
+export function extractSessions(fromMs, toMs, patterns = bigConsumerPatterns()) {
+  const names = getAllPlugNames(); // Map sn -> display name
+  const byPattern = patternMap(names, patterns);
   const sessions = [];
   const colorIdx = getPlugColorIdx();
-  for (const [pattern, sns] of byPattern) {
-    const rows = [];
-    // Warm up from before the requested window so an overnight session keeps
-    // its real start. Energy, peak, and average are still clipped to the window.
-    for (const sn of sns) for (const r of getPlugSamplesForSn(sn, sampleFromMs, toMs)) rows.push({ ts: r.ts, watts: r.watts, sn });
-    rows.sort((a, b) => a.ts - b.ts);
-    const displayName = (sn) => {
-      const n = names.get(sn) ?? sn;
-      return plugGroupForName(n)?.name ?? n;
-    };
-    // Color keyed to the same SN the Consume tiles use (group SN for
-    // aggregates like cooking, member SN otherwise).
-    const repSn = (sn) => plugGroupForName(names.get(sn) ?? "")?.sn ?? sn;
-    const lastW = new Map(); // sn -> last watts (member plugs interleave)
-    let cur = null; // open session
-    const flush = (endTs) => {
-      if (endTs <= fromMs || cur.startTs >= toMs) return;
-      const activeFrom = Math.max(cur.startTs, fromMs);
-      const activeTo = Math.min(endTs, toMs);
-      const durH = (activeTo - activeFrom) / 3600000;
-      const kwh = Math.round(cur.wh / 10) / 100; // Wh → kWh, 2 decimals
-      sessions.push({
-        device: cur.device,
-        colorIdx: colorIdx.get(repSn(cur.repSn)) ?? colorIdx.get(cur.repSn) ?? null,
-        start: cur.startTs,
-        end: endTs,
-        avgW: durH > 0.001 ? Math.round(cur.wh / durH) : Math.round(cur.peakW),
-        peakW: Math.round(cur.peakW),
-        kwh,
-        ongoing: endTs === cur.prevTs && cur.belowSince == null,
-      });
-    };
-    for (const r of rows) {
-      if (r.watts == null) continue;
-      lastW.set(r.sn, r.watts);
-      let sumW = 0;
-      for (const v of lastW.values()) sumW += v;
-      if (!cur) {
-        if (sumW >= START_W) {
-          cur = { device: displayName(r.sn), repSn: r.sn, startTs: r.ts, belowSince: null, peakW: 0, wh: 0, prevTs: r.ts, prevW: sumW };
-        }
-        continue;
-      }
-      const integrationFrom = Math.max(cur.prevTs, fromMs);
-      const integrationTo = Math.min(r.ts, toMs);
-      const dtH = integrationFrom < integrationTo ? Math.min(integrationTo - integrationFrom, 15 * 60 * 1000) / 3600000 : 0;
-      cur.wh += ((cur.prevW + sumW) / 2) * dtH;
-      cur.prevTs = r.ts;
-      cur.prevW = sumW;
-      if (r.ts >= fromMs) cur.peakW = Math.max(cur.peakW, sumW);
-      if (sumW >= START_W) {
-        cur.belowSince = null;
-      } else if (sumW < END_W) {
-        cur.belowSince ??= r.ts;
-        if (r.ts - cur.belowSince >= endGraceMs(pattern)) {
-          flush(r.ts);
-          cur = null;
-        }
-      }
+  const effectiveTo = Math.min(toMs, Date.now());
+
+  for (const [pattern, snsSet] of byPattern) {
+    const snArr = [...snsSet];
+    const key = `${pattern}|${snArr.join(",")}`;
+    let state = sessionTrackers.get(key);
+
+    // Historical window reaching behind this tracker's replay horizon: run a
+    // one-off bounded replay (6 h warm-up) without touching tracker state.
+    if ((state && (effectiveTo < state.fedToMs || fromMs < state.anchorMs)) || effectiveTo <= fromMs) {
+      const meta = groupMeta(names);
+      const sm = createSm();
+      const anchorMs = Math.max(0, fromMs - INITIAL_WARMUP_MS);
+      mergeSnRows(snArr, anchorMs, effectiveTo, (ts, watts, sn) => pushSample(sm, pattern, ts, sn, watts, fromMs, effectiveTo, meta));
+      const flush = (endTs, c, ongoing) => {
+        if (endTs <= fromMs || c.startTs >= effectiveTo) return;
+        const activeFrom = Math.max(c.startTs, fromMs);
+        const activeTo = Math.min(endTs, effectiveTo);
+        const durH = (activeTo - activeFrom) / 3600000;
+        sessions.push({
+          device: c.device,
+          colorIdx: colorIdx.get(meta.repSn(c.repSn)) ?? colorIdx.get(c.repSn) ?? null,
+          start: c.startTs,
+          end: endTs,
+          avgW: durH > 0.001 ? Math.round(c.wh / durH) : Math.round(c.peakW),
+          peakW: Math.round(c.peakW),
+          kwh: Math.round(c.wh / 10) / 100,
+          ongoing,
+        });
+      };
+      for (const c of sm.closed) flush(c.endTs, c, false);
+      if (sm.cur) flush(sm.cur.prevTs, sm.cur, sm.cur.belowSince == null);
+      continue;
     }
-    if (cur) flush(cur.prevTs); // still running at the window edge
+
+    if (!state) {
+      const anchorMs = Math.max(0, fromMs - INITIAL_WARMUP_MS);
+      state = makeTracker(pattern, snArr, names, anchorMs, effectiveTo);
+      sessionTrackers.set(key, state);
+    } else {
+      advanceTracker(state, effectiveTo);
+    }
+
+    const candidates = [];
+    for (const c of state.sm.closed) {
+      if (c.endTs > fromMs && c.startTs < effectiveTo) candidates.push({ ...c, ongoing: false });
+    }
+    const cur = state.sm.cur;
+    if (cur && cur.prevTs > fromMs && cur.startTs < effectiveTo) {
+      candidates.push({
+        device: cur.device,
+        repSn: cur.repSn,
+        startTs: cur.startTs,
+        endTs: cur.prevTs,
+        wh: cur.wh,
+        peakW: cur.peakW,
+        ongoing: cur.belowSince == null,
+      });
+    }
+
+    for (const c of candidates) {
+      let wh = c.wh;
+      let peakW = c.peakW;
+      if (c.startTs < fromMs) ({ wh, peakW } = integrateWindowWhPeak(snArr, fromMs, c.endTs));
+      const activeFrom = Math.max(c.startTs, fromMs);
+      const activeTo = Math.min(c.endTs, effectiveTo);
+      const durH = (activeTo - activeFrom) / 3600000;
+      sessions.push({
+        device: c.device,
+        colorIdx: colorIdx.get(state.meta.repSn(c.repSn)) ?? colorIdx.get(c.repSn) ?? null,
+        start: c.startTs,
+        end: c.endTs,
+        avgW: durH > 0.001 ? Math.round(wh / durH) : Math.round(peakW),
+        peakW: Math.round(peakW),
+        kwh: Math.round(wh / 10) / 100,
+        ongoing: c.ongoing,
+      });
+    }
   }
   return sessions.sort((a, b) => a.start - b.start);
+}
+
+// Warm the per-pattern trackers shortly after boot so the first user request
+// doesn't pay the one-time anchor replay. Yields to the event loop between
+// patterns.
+export async function prewarmSessions() {
+  const now = Date.now();
+  const names = getAllPlugNames();
+  const byPattern = patternMap(names, bigConsumerPatterns());
+  for (const [pattern, snsSet] of byPattern) {
+    const snArr = [...snsSet];
+    const key = `${pattern}|${snArr.join(",")}`;
+    if (!sessionTrackers.has(key)) {
+      const anchorMs = Math.max(0, now - 7 * 86400000 - INITIAL_WARMUP_MS);
+      sessionTrackers.set(key, makeTracker(pattern, snArr, names, anchorMs, now));
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }

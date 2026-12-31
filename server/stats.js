@@ -21,7 +21,8 @@ import {
   ensurePlugColors,
   getPlugColorIdx,
   getCloudHomeDayPower,
-  getPlugSamples,
+  getPlugSamplesBucketed,
+  getBattGridChargeBucketed,
 } from "./db.js";
 import { savedEur } from "./savings.js";
 import { batteryCloudDayPower, dayBattery, dayGridImportKwh, dayPv } from "./energy-day.js";
@@ -792,9 +793,18 @@ export function registerStatsRoute(app, deps) {
   // at the selected day; week/month give one bar per day INSIDE the period
   // (like the source tiles). "rest" = home − Σ plugs, floored at 0 (same
   // convention as the Consume tab's Rest-of-home).
+  // Short TTL cache: the simple view fires a section probe + 4 period cards
+  // (and /api/watch/status reads type=day too) — without server-side caching
+  // every one of those recomputed the same sums and hourly buckets.
+  const consumersCache = new Map();
+
   app.get("/api/stats/consumers", (req, res) => {
     const type = ["day", "week", "month", "year"].includes(req.query.type) ? req.query.type : "day";
     const offset = Math.max(0, Math.min(Number(req.query.offset ?? 0) || 0, 400));
+    const cacheKey = `${type}:${offset}`;
+    const ttlMs = offset === 0 ? 15000 : 60000;
+    const cached = consumersCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < ttlMs) return res.json(cached.payload);
     const r2 = (v) => Math.round(v * 100) / 100;
     const dayMs = 86400000;
     const dayStart = new Date();
@@ -931,31 +941,33 @@ export function registerStatsRoute(app, deps) {
       // render home-only (rest) bars.
       const dayStartMs = new Date(`${startStr}T00:00:00`).getTime();
       const homeH = hourlyKwhFromRows(getCloudHomeDayPower(startStr, endStr));
-      const plugWH = new Map(); // sn -> 24 × {s, c}
-      for (const r of getPlugSamples(dayStartMs, dayStartMs + dayMs - 1)) {
-        if (r.watts == null) continue;
-        const h = new Date(r.ts).getHours();
-        if (!plugWH.has(r.sn)) plugWH.set(r.sn, Array.from({ length: 24 }, () => ({ s: 0, c: 0 })));
-        const cell = plugWH.get(r.sn)[h];
-        cell.s += r.watts;
-        cell.c++;
+      // Hourly means in SQL (was: all ~600k daily plug rows + ~80k battery
+      // rows materialized in JS per request — 2026-12-31 prod profiling).
+      const plugHourW = new Map(); // sn -> (avg watts|null)[24]
+      for (const r of getPlugSamplesBucketed(dayStartMs, dayStartMs + dayMs - 1, 3600000)) {
+        if (r.w == null) continue;
+        const h = new Date(r.bt).getHours();
+        let arr = plugHourW.get(r.sn);
+        if (!arr) {
+          arr = new Array(24).fill(null);
+          plugHourW.set(r.sn, arr);
+        }
+        arr[h] = r.w;
       }
       // Battery grid charge holds no plug_samples either — its watts are
       // derived per battery snapshot (max(0, charge − pv)); mean watts over
       // the hour = Wh, same math as the plugs.
-      const battWH = Array.from({ length: 24 }, () => ({ s: 0, c: 0 }));
-      for (const r of getBatteryHistory(dayStartMs, dayStartMs + dayMs - 1)) {
-        const w = Math.max(0, (r.charge_w ?? 0) - Math.min(r.pv_w ?? 0, r.charge_w ?? 0));
-        const cell = battWH[new Date(r.ts).getHours()];
-        cell.s += w;
-        cell.c++;
+      const battHourW = new Array(24).fill(null);
+      for (const r of getBattGridChargeBucketed(dayStartMs, dayStartMs + dayMs - 1, 3600000)) {
+        if (r.w == null) continue;
+        battHourW[new Date(r.bt).getHours()] = r.w;
       }
       // Group SNs hold no samples themselves — sum the members' hourly
       // means (mean watts over the hour = Wh per member).
       const hourlyKwh = (sn, h) => {
         if (sn === BATT_GRID_SN) {
-          const cell = battWH[h];
-          return cell.c ? r2(cell.s / cell.c / 1000) : 0;
+          const w = battHourW[h];
+          return w != null ? r2(w / 1000) : 0;
         }
         const estimatedConsumer = estimatedBySn.get(sn);
         if (estimatedConsumer) {
@@ -964,13 +976,13 @@ export function registerStatsRoute(app, deps) {
         }
         const ms = membersOf.get(sn);
         if (!ms) {
-          const cell = plugWH.get(sn)?.[h];
-          return cell?.c ? r2(cell.s / cell.c / 1000) : 0;
+          const w = plugHourW.get(sn)?.[h];
+          return w != null ? r2(w / 1000) : 0;
         }
         let sum = 0;
         for (const m of ms) {
-          const cell = plugWH.get(m)?.[h];
-          if (cell?.c) sum += cell.s / cell.c / 1000;
+          const w = plugHourW.get(m)?.[h];
+          if (w != null) sum += w / 1000;
         }
         return r2(sum);
       };
@@ -1043,7 +1055,7 @@ export function registerStatsRoute(app, deps) {
     }
 
     const earliest = getEarliestPlugDate();
-    res.json({
+    const payload = {
       ok: true,
       data: {
         label,
@@ -1058,7 +1070,14 @@ export function registerStatsRoute(app, deps) {
         bars,
         historyV: getHistoryVersion(),
       },
-    });
+    };
+    if (consumersCache.size > 80) {
+      for (const [k, v] of consumersCache) {
+        if (Date.now() - v.at > 120000) consumersCache.delete(k);
+      }
+    }
+    consumersCache.set(cacheKey, { at: Date.now(), payload });
+    res.json(payload);
   });
 
   // Top/bottom 3 production days (Dashboard tiles) — ranked by pv_daily's
